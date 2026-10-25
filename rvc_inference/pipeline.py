@@ -244,6 +244,7 @@ class RVCPipeline:
         resample_sr: int,
         resample_fn,       # callable(waveform_1d, sr_in, sr_out) -> waveform_1d
         device,
+        progress=None,     # callable(completed_segments, total_segments)
     ):
         """Returns (waveform_1d float32 CPU, out_sr int)."""
         if if_f0 == 1 and pitch_model is None:
@@ -266,16 +267,18 @@ class RVCPipeline:
                 "ERROR: speaker id %d is out of range for %d speakers in %s"
                 % (int(sid_t.max()), net_g.voice_n_spk, net_g.voice_path))
         audio = highpass_48hz(audio)
-        opt_ts = self.split_points(audio)
-        if audio.shape[0] <= self.t_pad:
-            # reflect padding needs pad < length; shorter clips would surface
-            # an opaque torch error (CUDA's x_pad=3 makes this reachable with
-            # a 2 s clip).
-            raise RuntimeError(
-                "ERROR: audio is too short for conversion (%d samples at 16 kHz; "
-                "need more than the %d-sample lead-in pad; trim less or run on CPU)"
-                % (audio.shape[0], self.t_pad))
-        audio_pad = F.pad(audio.unsqueeze(0), (self.t_pad, self.t_pad), mode="reflect").squeeze(0)
+        if audio.shape[0] == 0:
+            raise RuntimeError("ERROR: audio is empty")
+        original_len = audio.shape[0]
+        # Reflect padding needs pad < length, which the CUDA window's 3 s
+        # lead-in violates for short clips. Zero-extend the tail so the pad
+        # stays valid, then trim the rendered tail back below; the extension
+        # only provides vocoder context and never reaches the output.
+        work = audio
+        if work.shape[0] <= self.t_pad:
+            work = F.pad(work, (0, self.t_pad + self.window - work.shape[0]))
+        opt_ts = self.split_points(work)
+        audio_pad = F.pad(work.unsqueeze(0), (self.t_pad, self.t_pad), mode="reflect").squeeze(0)
         p_len = audio_pad.shape[0] // self.window
         pitch, pitchf = None, None
         if if_f0 == 1:
@@ -287,6 +290,9 @@ class RVCPipeline:
             pitch, pitchf = coarse_f0(f0_hz, f0_up_key, filter_radius)
             pitch = pitch.reshape(1, -1)[:, :p_len].to(device).long()
             pitchf = pitchf.reshape(1, -1)[:, :p_len].float().to(device)
+        segments = len(opt_ts) + 1
+        if progress is not None:
+            progress(0, segments)
         audio_opt = []
         s = 0
         t = None
@@ -300,13 +306,19 @@ class RVCPipeline:
                           index, index_rate, version, protect, device)
             audio_opt.append(seg[self.t_pad_tgt:-self.t_pad_tgt])
             s = t
+            if progress is not None:
+                progress(len(audio_opt), segments)
         sl = slice((t // self.window if t is not None else 0), None)
         seg = self.vc(hubert, net_g, sid_t, audio_pad[t:] if t is not None else audio_pad,
                       pitch[:, sl] if pitch is not None else None,
                       pitchf[:, sl] if pitchf is not None else None,
                       index, index_rate, version, protect, device)
         audio_opt.append(seg[self.t_pad_tgt:-self.t_pad_tgt])
+        if progress is not None:
+            progress(len(audio_opt), segments)
         out = torch.cat(audio_opt)
+        if original_len < work.shape[0]:
+            out = out[: max(1, int(round(original_len * self.tgt_sr / self.sr)))]
         if rms_mix_rate != 1:
             out = change_rms(audio, 16000, out, self.tgt_sr, rms_mix_rate)
         if self.tgt_sr != resample_sr >= 16000:

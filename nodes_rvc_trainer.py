@@ -24,6 +24,7 @@ RVC_DATASET = io.Custom("RVC_DATASET")
 AUDIO_EXTENSIONS = (".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".aiff", ".wma")
 HUBERT_FILES = ("hubert_base.safetensors",)
 RMVPE_FILES = ("rmvpe.safetensors",)
+PRETRAINED_NAME = re.compile(r"^(f0?[GDF])(\d+k)?\.pth$", re.IGNORECASE)
 VERSION_OPTIONS = ["v2", "v1"]
 SAMPLE_RATE_OPTIONS = ["48k", "40k", "32k"]
 F0_METHOD_OPTIONS = ["rmvpe", "pm"]
@@ -74,10 +75,22 @@ def _rvc_model_file(kind):
     )
 
 
-def _pretrained_options():
-    options = [NONE_OPTION]
-    options.extend(sorted(name for name in folder_paths.get_filename_list("rvc") if name.lower().endswith(".pth")))
-    return options
+def _pretrained_options(files=None):
+    """Selectable fine-tuning bases: f0G*.pth bases and exported voice models.
+
+    Discriminator (D*) and non-f0 (G*) training checkpoints are filtered out:
+    they cannot be loaded as a generator and only clutter the dropdown.
+    """
+    files = folder_paths.get_filename_list("rvc") if files is None else files
+    options = []
+    for name in files:
+        if not name.lower().endswith(".pth"):
+            continue
+        base = os.path.basename(name)
+        if PRETRAINED_NAME.match(base) and not base.lower().startswith("f0g"):
+            continue
+        options.append(name)
+    return [NONE_OPTION] + sorted(options)
 
 
 def _folder_sources(audio_folder):
@@ -205,7 +218,7 @@ class RVCTrainModel(io.ComfyNode):
                 io.Int.Input("batch_size", default=4, min=1, max=64, tooltip="Training batch size."),
                 io.Int.Input("save_every_epoch", default=10, min=1, max=1000, tooltip="Save a checkpoint and export the voice model every N epochs."),
                 io.Float.Input("learning_rate", default=1e-4, min=1e-6, max=1e-2, step=1e-6, tooltip="AdamW learning rate."),
-                io.Combo.Input("pretrained", options=_pretrained_options(), default=NONE_OPTION, tooltip="Pretrained RVC .pth to fine-tune from; must match version and sample rate (e.g. f0G48k.pth). Without one the generator trains from random weights and produces unusable audio."),
+                io.Combo.Input("pretrained", options=_pretrained_options(), default=NONE_OPTION, tooltip="f0G*.pth base or an exported voice model to fine-tune from; must match the dataset version and sample rate. D*/G* training checkpoints are hidden. Without one the generator trains from random weights and produces unusable audio."),
                 io.Boolean.Input("resume", default=False, tooltip="Continue from the newest checkpoint in the dataset folder."),
             ],
             outputs=[

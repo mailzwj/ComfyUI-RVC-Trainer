@@ -12,10 +12,12 @@ import torch
 from comfy_api.latest import io
 
 try:
+    from .rvc_inference.blend import blend_payloads, load_payload, save_payload
     from .rvc_inference.index_loader import load_index
     from .rvc_inference.loader import load_hubert, load_pitch, load_voice
     from .rvc_inference.pipeline import RVCPipeline
 except ImportError:  # pragma: no cover - absolute form when the pack is on sys.path
+    from rvc_inference.blend import blend_payloads, load_payload, save_payload
     from rvc_inference.index_loader import load_index
     from rvc_inference.loader import load_hubert, load_pitch, load_voice
     from rvc_inference.pipeline import RVCPipeline
@@ -29,6 +31,7 @@ RVC_INDEX = io.Custom("RVC_INDEX")
 RVC_HUBERT = io.Custom("RVC_HUBERT")
 RVC_PITCH = io.Custom("RVC_PITCH")
 
+AUTO_OPTION = "(auto)"
 NONE_OPTION = "(none)"
 PRETRAINED_NAME = re.compile(r"^(f0?[GDF])(\d+k)?\.pth$", re.IGNORECASE)
 
@@ -49,7 +52,47 @@ def _voice_options(files):
 
 def _index_options(files):
     opts = [rel for rel in files if rel.lower().endswith((".index", ".npy"))]
-    return [NONE_OPTION] + sorted(opts, key=os.path.basename)
+    return [AUTO_OPTION, NONE_OPTION] + sorted(opts, key=os.path.basename)
+
+
+def _faiss_available():
+    try:
+        import faiss  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _auto_index_name(voice_pth, files, prefer_faiss=None):
+    """Find the index that shares the voice's stem, preferring .index over .npy.
+
+    Looks in the voice's own folder first, then anywhere else in models/rvc for
+    the same base name. Returns None when nothing matches.
+    """
+    if prefer_faiss is None:
+        prefer_faiss = _faiss_available()
+    suffixes = (".index", ".npy") if prefer_faiss else (".npy", ".index")
+    stem = os.path.splitext(voice_pth)[0]
+    lowered = {rel.lower(): rel for rel in files}
+    for suffix in suffixes:
+        found = lowered.get((stem + suffix).lower())
+        if found:
+            return found
+    base = os.path.basename(stem).lower()
+    matches = [
+        rel for rel in files
+        if os.path.splitext(os.path.basename(rel))[0].lower() == base
+        and rel.lower().endswith((".index", ".npy"))
+    ]
+    order = {suffix: position for position, suffix in enumerate(suffixes)}
+    matches.sort(key=lambda rel: (order[os.path.splitext(rel)[1].lower()], rel))
+    return matches[0] if matches else None
+
+
+def _index_dim(index):
+    if index.kind == "feats":
+        return int(index.data.shape[1])
+    return int(index.data.d)
 
 
 def _base_model_options(files, kind):
@@ -75,6 +118,27 @@ def _resolve(name):
     return folder_paths.get_full_path_or_raise("rvc", name)
 
 
+def _safe_component(value, label):
+    name = re.sub(r"[^0-9A-Za-z_.\-]+", "_", os.path.basename(value.strip().strip('"'))).strip("._-")
+    if not name:
+        raise ValueError("%s must contain letters or digits" % label)
+    return name
+
+
+def _contained(base, name):
+    path = os.path.abspath(os.path.join(base, name))
+    if os.path.commonpath([os.path.abspath(base), path]) != os.path.abspath(base):
+        raise ValueError("Refusing to write outside %s: %s" % (base, path))
+    return path
+
+
+def _voice_output_dir():
+    folders = folder_paths.get_folder_paths("rvc")
+    directory = folders[0] if folders else os.path.join(folder_paths.models_dir, "rvc")
+    os.makedirs(directory, exist_ok=True)
+    return directory
+
+
 class RVCVoiceLoader(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -86,19 +150,73 @@ class RVCVoiceLoader(io.ComfyNode):
             inputs=[
                 io.Combo.Input("voice_pth", options=_voice_options(_rvc_files()),
                                tooltip="RVC voice checkpoint (.pth) exported by RVC-Project, under models/rvc."),
-                io.Combo.Input("index_file", options=_index_options(_rvc_files()), default=NONE_OPTION,
-                               tooltip="Feature index (.npy or .index) for retrieval timbre blending; (none) disables. "
-                                       "Place files under models/rvc."),
+                io.Combo.Input("index_file", options=_index_options(_rvc_files()), default=AUTO_OPTION,
+                               tooltip="(auto) picks the .index/.npy that shares the voice's file name; "
+                                       "(none) disables retrieval; or pick one explicitly under models/rvc."),
             ],
             outputs=[RVC_VOICE.Output(display_name="voice"), RVC_INDEX.Output(display_name="index")],
         )
 
     @classmethod
-    def execute(cls, voice_pth, index_file=NONE_OPTION):
+    def execute(cls, voice_pth, index_file=AUTO_OPTION):
         device = comfy.model_management.get_torch_device()
         voice = load_voice(_resolve(voice_pth), device)
-        index = load_index(_resolve(index_file)) if index_file != NONE_OPTION else None
+        if index_file == AUTO_OPTION:
+            index_file = _auto_index_name(voice_pth, _rvc_files())
+            if index_file is None:
+                LOGGER.warning("RVC voice %s: no matching .index/.npy, retrieval disabled", voice_pth)
+            else:
+                LOGGER.info("RVC voice %s: auto-selected index %s", voice_pth, index_file)
+        if index_file is None or index_file == NONE_OPTION:
+            return io.NodeOutput(voice, None)
+        index = load_index(_resolve(index_file))
+        expected = 256 if voice.voice_version == "v1" else 768
+        actual = _index_dim(index)
+        if actual != expected:
+            raise RuntimeError(
+                "ERROR: index %s has %d-d features but the %s voice needs %d-d; "
+                "pick the index trained with this voice" % (index_file, actual, voice.voice_version, expected))
+        LOGGER.info("RVC voice %s: using index %s (%d-d)", voice_pth, index_file, actual)
         return io.NodeOutput(voice, index)
+
+
+class RVCVoiceBlend(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="RVCVoiceBlend",
+            display_name="RVC Voice Blend",
+            category=CATEGORY,
+            description="Interpolate two loaded voice models into a new .pth under models/rvc.",
+            inputs=[
+                RVC_VOICE.Input("voice_a", tooltip="First voice; the blend keeps its version/sample-rate metadata."),
+                RVC_VOICE.Input("voice_b", tooltip="Second voice; must match A in version, sample rate and speaker slots."),
+                io.Float.Input("ratio", default=0.5, min=0.0, max=1.0, step=0.05,
+                               tooltip="Weight of voice B: 0 keeps A, 1 keeps B."),
+                io.String.Input("model_name", default="blended_voice",
+                                tooltip="File name (without .pth) for the blended voice."),
+                io.Boolean.Input("overwrite", default=False,
+                                 tooltip="Replace an existing .pth with the same name."),
+            ],
+            outputs=[RVC_VOICE.Output(display_name="voice"), io.String.Output(display_name="model_path")],
+        )
+
+    @classmethod
+    def execute(cls, voice_a, voice_b, ratio=0.5, model_name="blended_voice", overwrite=False):
+        path_a = getattr(voice_a, "voice_path", None)
+        path_b = getattr(voice_b, "voice_path", None)
+        if not path_a or not path_b:
+            raise ValueError("RVC Voice Blend needs voices produced by RVC Voice Loader")
+        name = _safe_component(model_name, "model name")
+        target = _contained(_voice_output_dir(), name + ".pth")
+        if os.path.exists(target) and not overwrite:
+            raise ValueError("Voice already exists: %s (enable overwrite to replace it)" % target)
+        payload = blend_payloads(load_payload(path_a), load_payload(path_b), ratio)
+        save_payload(payload, target)
+        voice = load_voice(target, comfy.model_management.get_torch_device())
+        LOGGER.info("RVC blend: %s + %s @ %.2f -> %s",
+                    os.path.basename(path_a), os.path.basename(path_b), float(ratio), target)
+        return io.NodeOutput(voice, target)
 
 
 class RVCHubertPitchLoader(io.ComfyNode):
@@ -172,7 +290,17 @@ class RVCExecute(io.ComfyNode):
         if_f0 = int(getattr(voice, "voice_if_f0", 1))
         version = voice.voice_version
         tgt_sr = int(voice.voice_tgt_sr)
-        sid = max(0, min(int(speaker_id), int(getattr(voice, "voice_n_spk", 1)) - 1))
+        n_spk = max(1, int(getattr(voice, "voice_n_spk", 1)))
+        requested_sid = int(speaker_id)
+        sid = max(0, min(requested_sid, n_spk - 1))
+        if sid != requested_sid:
+            LOGGER.warning("speaker_id=%d is outside 0..%d for %s; using %d",
+                           requested_sid, n_spk - 1, voice.voice_path, sid)
+        requested_sr = int(resample_sr)
+        if 0 < requested_sr < 16000:
+            LOGGER.warning("resample_sr=%d is below 16000 Hz and was ignored; output stays at %d Hz",
+                           requested_sr, tgt_sr)
+            requested_sr = 0
         if if_f0 == 1 and f0_method != pitch.pitch_kind:
             raise RuntimeError("ERROR: f0_method=%s but the pitch model is %s." % (f0_method, pitch.pitch_kind))
 
@@ -184,6 +312,17 @@ class RVCExecute(io.ComfyNode):
 
         cuda = load_device.type == "cuda"
         pipe = RVCPipeline(tgt_sr, **(_CUDA_WINDOW if cuda else _CPU_WINDOW))
+        bar = {"handle": None, "total": None}
+
+        def _report(done, total):
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            if total <= 1:
+                return
+            if bar["handle"] is None or bar["total"] != total:
+                bar["handle"] = comfy.utils.ProgressBar(total)
+                bar["total"] = total
+            bar["handle"].update_absolute(done, total)
+
         outs = []
         try:
             with torch.autocast("cuda", dtype=torch.float16, enabled=cuda):
@@ -193,9 +332,11 @@ class RVCExecute(io.ComfyNode):
                     out, out_sr = pipe.convert(hubert, voice, torch.tensor([[sid]]), pitch, index,
                                                index_rate, version, monos, int(f0_up_key), if_f0,
                                                float(protect), int(filter_radius), float(rms_mix_rate),
-                                               int(resample_sr) or tgt_sr,
-                                               _resample_fn, load_device)
+                                               requested_sr or tgt_sr,
+                                               _resample_fn, load_device, _report)
                     outs.append(out.unsqueeze(0))
+                    bar["handle"] = None
+                    bar["total"] = None
                     comfy.model_management.throw_exception_if_processing_interrupted()
         finally:
             comfy.model_management.soft_empty_cache()
@@ -277,7 +418,7 @@ class RVCAudioSynthesis(io.ComfyNode):
             inputs=[
                 io.Autogrow.Input("audios", template=template, tooltip="Clips to combine, in connection order."),
                 io.Combo.Input("mode", options=["merge", "concat"], default="concat",
-                               tooltip="merge: average padded takes; concat: join takes end to end."),
+                               tooltip="merge: sum overlapping takes (peak-capped); concat: join takes end to end."),
             ],
             outputs=[io.Audio.Output(display_name="audio")],
         )
@@ -301,6 +442,7 @@ class RVCAudioSynthesis(io.ComfyNode):
 
 NODE_CLASS_MAPPINGS = {
     "RVCVoiceLoader": RVCVoiceLoader,
+    "RVCVoiceBlend": RVCVoiceBlend,
     "RVCHubertPitchLoader": RVCHubertPitchLoader,
     "RVCExecute": RVCExecute,
     "RVCAudioSynthesis": RVCAudioSynthesis,
@@ -308,6 +450,7 @@ NODE_CLASS_MAPPINGS = {
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "RVCVoiceLoader": "RVC Voice Loader",
+    "RVCVoiceBlend": "RVC Voice Blend",
     "RVCHubertPitchLoader": "RVC Hubert & Pitch Loader",
     "RVCExecute": "RVC Execute",
     "RVCAudioSynthesis": "RVC Audio Synthesis",

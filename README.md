@@ -44,18 +44,23 @@
 
 | 节点 | 输入 | 输出 |
 | --- | --- | --- |
-| **RVC Voice Loader** | `voice_pth`（下拉，来自 `models/rvc/**/*.pth`，多级目录，自动排除 pretrained 底模）、`index_file`（下拉：`(none)`、`*.index`、`*.npy`） | `voice`、`index` |
+| **RVC Voice Loader** | `voice_pth`（下拉，来自 `models/rvc/**/*.pth`，多级目录，自动排除 pretrained 底模）、`index_file`（默认 `(auto)`：匹配同名 `.index`/`.npy`；也可选 `(none)` 或手动指定） | `voice`、`index` |
+| **RVC Voice Blend** | `voice_a`、`voice_b`、`ratio`（B 的权重 0–1）、`model_name`、`overwrite` | `voice`、`model_path` |
 | **RVC Hubert & Pitch Loader** | `hubert_file`（默认 `hubert_base.safetensors`）、`pitch_file`（默认 `rmvpe.safetensors`，可选 `fcpe.safetensors`） | `hubert`、`pitch` |
 | **RVC Execute** | `voice`、`hubert`、`pitch`、`audio`、`index`（可选）＋参数 `f0_method`、`f0_up_key`、`speaker_id`、`index_rate`、`protect`、`filter_radius`、`rms_mix_rate`、`resample_sr` | `audio` |
-| **RVC Audio Synthesis** | `audios`（Autogrow，可拖入任意多个）、`mode`（`merge`＝混合平均，`concat`＝顺序拼接） | `audio` |
+| **RVC Audio Synthesis** | `audios`（Autogrow，可拖入任意多个）、`mode`（`merge`＝重叠部分直接相加并做峰值保护，`concat`＝顺序拼接） | `audio` |
 
 使用方法：
 
 1. 将音色模型放到 `models/rvc/<dir>/`，`hubert_base.safetensors` 与 `rmvpe.safetensors`（或 `fcpe.safetensors`）放到 `models/rvc/`。
 2. 依次创建 Voice Loader / Hubert & Pitch Loader / Execute，把 Load Audio 的输出接到 Execute 的 `audio`。
 3. `f0_method` 必须与 Hubert & Pitch Loader 所选的 pitch 模型匹配（`rmvpe.safetensors` ↔ `rmvpe`，`fcpe.safetensors` ↔ `fcpe`）。
-4. 输出采样率跟随音色模型，除非 `resample_sr` 非 0。
-5. 输出接 Save Audio 或 Preview Audio。
+4. `index_file` 默认 `(auto)`，按 `<voice同名>.index` / `.npy` 自动配对；找不到匹配索引时禁用检索并打日志。手动选中的索引会校验特征维度（v1 256 维 / v2 768 维），不匹配直接报错，避免用错索引污染音色。
+5. 输出采样率跟随音色模型，除非 `resample_sr` ≥ 16000；`resample_sr` 在 1–15999 之间会被忽略并打警告。
+6. 1–3 秒的短句也能直接转换：内部对不足 3 秒（CPU 窗口 1 秒）的音频做尾部补零，输出再按原时长裁回；长音频按内部切片显示进度条。
+7. 输出接 Save Audio 或 Preview Audio。
+
+**RVC Voice Blend** 把两个已加载音色的权重按 `A*(1-ratio)+B*ratio` 融合，并保存为 `models/rvc/<model_name>.pth`，输出可直接接 `RVC Execute`。两个模型的 version、采样率、f0 和说话人槽位必须一致；`overwrite` 默认关闭，防止覆盖已有模型。融合音质属实验性，建议多试几档比例。
 
 推理代码完全内置（`rvc_inference/`）：高通滤波、长音频自动切片、f0 提取（RMVPE/FCPE）、ContentVec 特征、faiss/npy 检索混合、保护度加权、合成器推理。`fp16 autocast` 在任何 CUDA GPU 上启用，无 CUDA 时回退 fp32。`faiss-cpu` 为可选依赖（读取 `.index`）；没有时 `.npy` 兜底可用。
 
@@ -77,10 +82,11 @@
 | v1 + 40k | `f0G40k.pth`（来自 `pretrained/`） |
 | v1 + 32k / 48k | `f0G32k.pth` / `f0G48k.pth`（来自 `pretrained/`） |
 
-两个注意点：
+注意点：
 
-- **务必选 f0 变体**（`f0G*.pth`），不是无 f0 的 `G*.pth` —— 本插件只训练 f0 引导模型，[`_load_pretrained`](rvc_train/train.py#L289-L290) 遇到非 f0 文件会直接报错。
-- **版本不匹配会报错**（[L287](rvc_train/train.py#L287) 校验 `version`），但官方 `f0G*.pth` 不带采样率元数据，**采样率匹配靠你自己按文件名保证**——选错不会报错，只会训出坏模型。v2 没有 40k 配置，所以 v2 只配 32k/48k 两个文件。
+- 下拉只保留 `f0G*.pth` 官方底模和已训练音色模型，`D*.pth`、无 f0 的 `G*.pth` 不会出现在列表里。
+- **务必选 f0 变体**（`f0G*.pth`）—— 本插件只训练 f0 引导模型，[`_load_pretrained`](rvc_train/train.py#L318-L319) 遇到非 f0 文件会直接报错。
+- 官方 `f0G*.pth` 不带采样率元数据，现在会用文件名校验（`f0G48k.pth` 必须配 48k）；版本不匹配（[L319](rvc_train/train.py#L319)）和权重 shape 不匹配也会给出"采样率/版本不匹配，请选 f0G<sr>k.pth"的提示，不再静默训出坏模型。v2 没有 40k 配置，所以 v2 只配 32k/48k 两个文件。
 
 ## 文件
 

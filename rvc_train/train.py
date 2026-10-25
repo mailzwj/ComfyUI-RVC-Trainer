@@ -274,6 +274,15 @@ def _latest_checkpoint(directory, pattern):
 
 
 def _load_pretrained(net_g, path, hps, version):
+    base = os.path.basename(path)
+    target_k = hps.data.sampling_rate // 1000
+    # Official f0G*.pth bases carry no sr metadata, so their filename is the
+    # only chance to catch a mismatched pick before training produces a bad voice.
+    sr_match = re.match(r"^f0?G(\d+)k\.pth$", base, re.IGNORECASE)
+    if sr_match and int(sr_match.group(1)) != target_k:
+        raise ValueError(
+            "预训练模型 %s 是 %sk，但当前数据集是 %sk；请选择 f0G%sk.pth"
+            % (base, sr_match.group(1), target_k, target_k))
     try:
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     except (pickle.UnpicklingError, zipfile.BadZipFile, EOFError):
@@ -308,8 +317,13 @@ def _load_pretrained(net_g, path, hps, version):
             merged[:rows].copy_(source[:rows])
             loaded[key] = merged
         else:
-            raise ValueError("pretrained %s has %s with shape %s but the model needs %s" % (os.path.basename(path), key, tuple(source.shape), tuple(value.shape)))
+            raise ValueError(
+                "预训练模型 %s 与当前模型不匹配（参数 %s：%s vs %s）。"
+                "通常是采样率或版本选错，请选择与数据集一致的 f0G%sk.pth"
+                % (base, key, tuple(source.shape), tuple(value.shape), target_k))
     missing = sorted(key for key in target if key not in loaded and not key.startswith("enc_q."))
     if missing:
-        raise ValueError("pretrained %s does not provide %s" % (os.path.basename(path), ", ".join(missing[:5])))
+        raise ValueError(
+            "预训练模型 %s 缺少参数 %s；版本或采样率可能不匹配，请选择 f0G%sk.pth"
+            % (base, ", ".join(missing[:5]), target_k))
     net_g.load_state_dict(loaded, strict=False)
